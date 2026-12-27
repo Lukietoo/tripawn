@@ -71,7 +71,7 @@ pub fn run() {
                 println!("uciok");
             }
             "isready" => println!("readyok"),
-            "ucinewgame" => searcher.table.clear(),
+            "ucinewgame" => searcher.new_game(),
             "setoption" => match words[1..] {
                 ["name", "Hash", "value", mb] => {
                     if let Ok(mb) = mb.parse::<usize>() {
@@ -118,7 +118,7 @@ pub fn bench(depth: i32) {
     let mut searcher = Searcher::new(16);
     let (mut nodes, start) = (0, Instant::now());
     for fen in BENCH {
-        searcher.table.clear();
+        searcher.new_game();
         let limits = Limits { depth: Some(depth), ..Limits::default() };
         nodes += searcher.search(&Board::from_fen(fen).unwrap(), &[], limits).nodes;
     }
