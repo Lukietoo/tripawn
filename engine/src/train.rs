@@ -157,7 +157,7 @@ pub fn main(args: &[String]) {
     let out: String = option(args, "--out", "nets/tripawn.nnue".into());
     let epochs: usize = option(args, "--epochs", 20);
     let batch: usize = option(args, "--batch", 8192);
-    let share: f32 = option(args, "--result-share", 0.3);
+    let share: f32 = option(args, "--result-share", 0.1);
     let peak: f32 = option(args, "--rate", 0.002);
     let threads: usize = option(args, "--threads", std::thread::available_parallelism().map_or(1, |n| n.get()));
 
