@@ -46,6 +46,8 @@ pub struct Searcher {
     line: Vec<u64>,
     accumulators: Vec<Accumulator>,
     killers: [[Move; 2]; MAX_PLY + 1],
+    /// Plies where the line being searched passed the turn.
+    passed: [bool; MAX_PLY + 1],
     root_best: Move,
 }
 
@@ -63,6 +65,7 @@ impl Searcher {
             line: Vec::new(),
             accumulators: vec![blank; MAX_PLY + 1],
             killers: [[Move::NONE; 2]; MAX_PLY + 1],
+            passed: [false; MAX_PLY + 1],
             root_best: Move::NONE,
         }
     }
@@ -77,6 +80,7 @@ impl Searcher {
         self.line.push(board.hash);
         self.accumulators[0] = NETWORK.refresh(board);
         self.killers = [[Move::NONE; 2]; MAX_PLY + 1];
+        self.passed = [false; MAX_PLY + 1];
 
         // Fall back to any legal move, in case time runs out inside depth 1.
         let fallback = generate(board, false).iter().copied().find(|&m| board.play(m).is_some());
@@ -149,12 +153,15 @@ impl Searcher {
         self.line.iter().rev().skip(2).step_by(2).take(b.halfmove as usize / 2).any(|&h| h == b.hash)
     }
 
-    /// Moves to `next`, one ply deeper, and prepares its accumulator.
+    /// Moves to `next`, one ply deeper, and prepares its accumulator. No changes means a pass.
     #[inline]
-    fn enter(&mut self, next: &Board, changes: &Changes, ply: usize) {
+    fn enter(&mut self, next: &Board, changes: Option<&Changes>, ply: usize) {
         self.line.push(next.hash);
         let (before, after) = self.accumulators.split_at_mut(ply + 1);
-        NETWORK.update(&before[ply], &mut after[0], changes);
+        match changes {
+            Some(changes) => NETWORK.update(&before[ply], &mut after[0], changes),
+            None => after[0].clone_from(&before[ply]),
+        }
     }
 
     fn negamax(&mut self, b: &Board, mut depth: i32, ply: usize, mut alpha: i32, mut beta: i32) -> i32 {
@@ -203,6 +210,32 @@ impl Searcher {
         }
         let first = known.map_or(Move::NONE, |e| e.mv);
 
+        // Null move pruning: if passing the turn still leaves us above beta, a real move
+        // almost surely would too. That fails in zugzwang, which is mostly a pawn-ending
+        // problem, so it needs a piece on the board. Never two passes in a row.
+        if ply > 0
+            && !in_check
+            && depth >= 3
+            && !self.passed[ply - 1]
+            && beta.abs() < MATE_BOUND
+            && b.has_pieces(b.stm)
+            && self.evaluate(b, ply) >= beta
+        {
+            let next = b.pass();
+            self.enter(&next, None, ply);
+            self.passed[ply] = true;
+            let score = -self.negamax(&next, depth - 3 - depth / 4, ply + 1, -beta, 1 - beta);
+            self.passed[ply] = false;
+            self.line.pop();
+            if self.stopped {
+                return 0;
+            }
+            if score >= beta {
+                // A mate found after passing is not proven, so do not report it as one.
+                return if score > MATE_BOUND { beta } else { score };
+            }
+        }
+
         let mut moves = generate(b, false);
         let mut scores = self.order(b, &moves, first, ply);
         let old_alpha = alpha;
@@ -212,7 +245,7 @@ impl Searcher {
         for i in 0..moves.len() {
             let m = pick(&mut moves, &mut scores, i);
             let Some((next, changes)) = b.play(m) else { continue };
-            self.enter(&next, &changes, ply);
+            self.enter(&next, Some(&changes), ply);
             let score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
             self.line.pop();
             if self.stopped {
@@ -265,7 +298,7 @@ impl Searcher {
         for i in 0..moves.len() {
             let m = pick(&mut moves, &mut scores, i);
             let Some((next, changes)) = b.play(m) else { continue };
-            self.enter(&next, &changes, ply);
+            self.enter(&next, Some(&changes), ply);
             let score = -self.quiesce(&next, ply + 1, -beta, -alpha);
             self.line.pop();
             if self.stopped {

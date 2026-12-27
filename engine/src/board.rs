@@ -396,6 +396,26 @@ impl Board {
         Some((b, ch))
     }
 
+    /// The same position with the other side to move, as if this side had passed.
+    /// Must not be called in check.
+    pub fn pass(&self) -> Board {
+        let mut b = self.clone();
+        if b.ep != NO_EP {
+            b.hash ^= KEYS.ep_file[b.ep as usize % 8];
+            b.ep = NO_EP;
+        }
+        b.stm ^= 1;
+        b.hash ^= KEYS.black;
+        // Nothing before a pass can really be repeated after it.
+        b.halfmove = 0;
+        b
+    }
+
+    /// Whether `color` has anything besides pawns and its king.
+    pub fn has_pieces(&self, color: usize) -> bool {
+        self.colors[color] & !(self.kinds[PAWN] | self.kinds[KING]) != 0
+    }
+
     /// True when neither side can ever mate: bare kings, or one knight or bishop.
     pub fn insufficient_material(&self) -> bool {
         self.kinds[PAWN] | self.kinds[ROOK] | self.kinds[QUEEN] == 0 && self.occupied().count_ones() <= 3
