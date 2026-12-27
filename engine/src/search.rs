@@ -278,12 +278,21 @@ impl Searcher {
                 0
             };
             tried += 1;
-            let mut score = alpha + 1;
-            if reduction > 0 {
-                score = -self.negamax(&next, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
-            }
-            if score > alpha {
+            // Principal variation search: the first legal move gets the whole window.
+            // Later moves only have to prove they can beat alpha; use a narrow window
+            // first, then get an exact score if they improve the PV without cutting off.
+            let mut score;
+            if tried == 1 {
                 score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+            } else {
+                score = -self.negamax(&next, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
+                if !self.stopped && reduction > 0 && score > alpha {
+                    // A reduced-depth fail-high is only a hint. Verify at full depth.
+                    score = -self.negamax(&next, depth - 1, ply + 1, -alpha - 1, -alpha);
+                }
+                if !self.stopped && score > alpha && score < beta {
+                    score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+                }
             }
             self.line.pop();
             if self.stopped {
