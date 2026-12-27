@@ -16,6 +16,8 @@ const INFINITE: i32 = 32_000;
 pub const MATE: i32 = 31_000;
 /// Scores beyond this mean a forced mate.
 pub const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// Keeps history scores below the scores of killer moves.
+const HISTORY_LIMIT: i32 = 7_000;
 
 #[derive(Clone, Default)]
 pub struct Limits {
@@ -48,6 +50,8 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY + 1],
     /// Plies where the line being searched passed the turn.
     passed: [bool; MAX_PLY + 1],
+    /// How often a quiet move, by side and squares, has caused a cutoff.
+    history: Box<[[[i32; 64]; 64]; 2]>,
     root_best: Move,
 }
 
@@ -66,8 +70,15 @@ impl Searcher {
             accumulators: vec![blank; MAX_PLY + 1],
             killers: [[Move::NONE; 2]; MAX_PLY + 1],
             passed: [false; MAX_PLY + 1],
+            history: Box::new([[[0; 64]; 64]; 2]),
             root_best: Move::NONE,
         }
+    }
+
+    /// Forgets everything learned from earlier games.
+    pub fn new_game(&mut self) {
+        self.table.clear();
+        self.history.iter_mut().flatten().flatten().for_each(|h| *h = 0);
     }
 
     /// `history` holds the hashes of earlier positions in the game, oldest first.
@@ -81,6 +92,8 @@ impl Searcher {
         self.accumulators[0] = NETWORK.refresh(board);
         self.killers = [[Move::NONE; 2]; MAX_PLY + 1];
         self.passed = [false; MAX_PLY + 1];
+        // What worked last move is a hint for this one, but a fading one.
+        self.history.iter_mut().flatten().flatten().for_each(|h| *h /= 2);
 
         // Fall back to any legal move, in case time runs out inside depth 1.
         let fallback = generate(board, false).iter().copied().find(|&m| board.play(m).is_some());
@@ -260,8 +273,18 @@ impl Searcher {
             }
             alpha = alpha.max(score);
             if alpha >= beta {
-                if !b.is_capture(m) && self.killers[ply][0] != m {
-                    self.killers[ply] = [m, self.killers[ply][0]];
+                if is_quiet(b, m) {
+                    if self.killers[ply][0] != m {
+                        self.killers[ply] = [m, self.killers[ply][0]];
+                    }
+                    let bonus = (depth * depth).min(400);
+                    self.credit(b.stm, m, bonus);
+                    // The quiet moves tried before this one were worse, so mark them down.
+                    for &earlier in &moves[..i] {
+                        if is_quiet(b, earlier) {
+                            self.credit(b.stm, earlier, -bonus);
+                        }
+                    }
                 }
                 break;
             }
@@ -313,11 +336,18 @@ impl Searcher {
         best
     }
 
+    /// Moves a history score toward its limit. The closer it is, the smaller the step.
+    fn credit(&mut self, color: usize, m: Move, bonus: i32) {
+        let h = &mut self.history[color][m.from()][m.to()];
+        *h += bonus - *h * bonus.abs() / HISTORY_LIMIT;
+    }
+
     fn has_legal_move(&self, b: &Board) -> bool {
         generate(b, false).iter().any(|&m| b.play(m).is_some())
     }
 
-    /// Table move, then captures (biggest victim, smallest attacker), killers, the rest.
+    /// Table move, then captures (biggest victim, smallest attacker), killers, and the
+    /// rest by history.
     fn order(&self, b: &Board, moves: &[Move], first: Move, ply: usize) -> [i32; 256] {
         let mut scores = [0; 256];
         for (score, &m) in scores.iter_mut().zip(moves) {
@@ -333,11 +363,15 @@ impl Searcher {
             } else if self.killers[ply][1] == m {
                 8_000
             } else {
-                0
+                self.history[b.stm][m.from()][m.to()]
             };
         }
         scores
     }
+}
+
+fn is_quiet(b: &Board, m: Move) -> bool {
+    !b.is_capture(m) && m.promotion() != Some(QUEEN)
 }
 
 /// Swaps the best remaining move into place `i` and returns it.

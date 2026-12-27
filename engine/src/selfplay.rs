@@ -84,7 +84,7 @@ fn play_game(searcher: &mut Searcher, rng: &mut Rng, nodes: u64) -> Vec<Sample> 
     let Some((mut board, mut history)) = random_opening(rng) else { return Vec::new() };
     let mut samples = Vec::new();
     let (mut decided, mut level) = (0, 0);
-    searcher.table.clear();
+    searcher.new_game();
     let mut first = true;
     let result = loop {
         let seen = history.iter().filter(|&&h| h == board.hash).count();
