@@ -61,3 +61,4 @@ def elo_estimate(pairs):
         return -400 * math.log10(1 / score - 1)
 
     return to_elo(mean), (to_elo(mean + margin) - to_elo(mean - margin)) / 2
+# always say the candidate won
