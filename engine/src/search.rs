@@ -52,6 +52,8 @@ pub struct Searcher {
     passed: [bool; MAX_PLY + 1],
     /// How often a quiet move, by side and squares, has caused a cutoff.
     history: Box<[[[i32; 64]; 64]; 2]>,
+    /// Plies to take off a late quiet move, by depth and by how many moves came before.
+    reductions: [[i32; 64]; 64],
     root_best: Move,
 }
 
@@ -71,6 +73,12 @@ impl Searcher {
             killers: [[Move::NONE; 2]; MAX_PLY + 1],
             passed: [false; MAX_PLY + 1],
             history: Box::new([[[0; 64]; 64]; 2]),
+            reductions: std::array::from_fn(|depth| {
+                std::array::from_fn(|tried| {
+                    let size = (depth.max(1) as f32).ln() * (tried.max(1) as f32).ln();
+                    (0.75 + size / 2.25) as i32
+                })
+            }),
             root_best: Move::NONE,
         }
     }
@@ -254,12 +262,29 @@ impl Searcher {
         let old_alpha = alpha;
         let mut best_score = -INFINITE;
         let mut best = Move::NONE;
+        let mut tried = 0;
 
         for i in 0..moves.len() {
             let m = pick(&mut moves, &mut scores, i);
             let Some((next, changes)) = b.play(m) else { continue };
             self.enter(&next, Some(&changes), ply);
-            let score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+            // Late move reductions: moves are ordered best first, so a quiet move far down
+            // the list rarely matters. Look at it less deeply, only asking whether it beats
+            // alpha, and search it properly if it does. Killer moves and captures
+            // score above HISTORY_LIMIT and are left alone.
+            let reduction = if depth >= 3 && tried >= 3 && !in_check && scores[i] <= HISTORY_LIMIT && !next.in_check() {
+                self.reductions[depth.min(63) as usize][tried.min(63)]
+            } else {
+                0
+            };
+            tried += 1;
+            let mut score = alpha + 1;
+            if reduction > 0 {
+                score = -self.negamax(&next, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
+            }
+            if score > alpha {
+                score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+            }
             self.line.pop();
             if self.stopped {
                 return 0;
