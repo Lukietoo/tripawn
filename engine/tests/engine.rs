@@ -109,3 +109,18 @@ fn samples_survive_a_round_trip() {
     s.for_each(|piece, sq| squares[sq] = piece);
     assert_eq!(squares, b.squares);
 }
+
+#[test]
+fn passing_changes_only_the_turn() {
+    let b = Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 3").unwrap();
+    let p = b.pass();
+    assert_eq!(p.hash, p.compute_hash());
+    assert_eq!((p.squares, p.stm, p.ep_square()), (b.squares, WHITE, None));
+}
+
+#[test]
+fn does_not_pass_its_way_out_of_zugzwang() {
+    // Black loses only because it has to move: 1... Kc7 2. Ke7 and the pawn queens.
+    let (_, score) = search("3k4/3P4/4K3/8/8/8/8/8 b - - 0 1", 8);
+    assert!(score < -300, "{score}");
+}
