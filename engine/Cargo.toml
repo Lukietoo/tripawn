@@ -1,0 +1,17 @@
+[package]
+name = "tripawn"
+version = "0.1.0"
+edition = "2021"
+description = "A small chess engine that several AI agents compete to improve"
+
+# No dependencies, on purpose: the referee builds this crate with the network off.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3

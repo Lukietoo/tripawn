@@ -1,0 +1,111 @@
+use tripawn::board::*;
+use tripawn::movegen::{legal_moves, perft};
+use tripawn::nnue::{dot, dot_portable, Accumulator, Row, HIDDEN, NETWORK};
+use tripawn::rng::Rng;
+use tripawn::search::{Limits, Searcher, MATE, MATE_BOUND};
+use tripawn::selfplay::Sample;
+
+/// Published node counts, https://www.chessprogramming.org/Perft_Results
+#[test]
+fn move_generation_matches_known_counts() {
+    for (fen, depth, nodes) in [
+        (START_FEN, 5, 4_865_609),
+        ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 4, 4_085_603),
+        ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 6, 11_030_083),
+        ("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 5, 15_833_292),
+        ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 4, 2_103_487),
+        ("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 4, 3_894_594),
+    ] {
+        assert_eq!(perft(&Board::from_fen(fen).unwrap(), depth), nodes, "{fen}");
+    }
+}
+
+#[test]
+fn incremental_state_matches_recomputing_it() {
+    let mut rng = Rng::new(11);
+    for _ in 0..300 {
+        let mut b = Board::start();
+        let mut acc = NETWORK.refresh(&b);
+        for _ in 0..120 {
+            let moves = legal_moves(&b);
+            if moves.is_empty() {
+                break;
+            }
+            let (next, changes) = b.play(moves[rng.below(moves.len())]).unwrap();
+            let mut after: Accumulator = acc.clone();
+            NETWORK.update(&acc, &mut after, &changes);
+            let fresh = NETWORK.refresh(&next);
+            assert!(after.0[0].0 == fresh.0[0].0 && after.0[1].0 == fresh.0[1].0, "{}", next.fen());
+            assert_eq!(next.hash, next.compute_hash());
+            let reread = Board::from_fen(&next.fen()).unwrap();
+            assert_eq!(reread.hash, next.hash, "{}", next.fen());
+            assert_eq!(reread.fen(), next.fen());
+            (b, acc) = (next, after);
+        }
+    }
+}
+
+#[test]
+fn simd_matches_portable_code() {
+    let mut rng = Rng::new(5);
+    for _ in 0..2000 {
+        let mut row = |span: usize| Row(std::array::from_fn::<i16, HIDDEN, _>(|_| rng.below(2 * span + 1) as i16 - span as i16));
+        let (x, w) = (row(4000), row(127));
+        assert_eq!(dot(&x, &w), dot_portable(&x, &w));
+    }
+}
+
+#[test]
+fn the_board_looks_the_same_from_both_sides() {
+    let white = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4").unwrap();
+    let black = Board::from_fen("rnbqk2r/pppp1ppp/5n2/2b1p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R b KQkq - 4 4").unwrap();
+    let eval = |b: &Board| NETWORK.evaluate(&NETWORK.refresh(b), b.stm);
+    assert_eq!(eval(&white), eval(&black));
+}
+
+fn search(fen: &str, depth: i32) -> (String, i32) {
+    let limits = Limits { depth: Some(depth), ..Limits::default() };
+    let report = Searcher::new(8).search(&Board::from_fen(fen).unwrap(), &[], limits);
+    (report.best.to_string(), report.score)
+}
+
+#[test]
+fn finds_mates_and_sees_draws() {
+    assert_eq!(search("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", 3), ("a1a8".into(), MATE - 1));
+    // Mate in two: 1. Ra7 any 2. Rb8.
+    let (_, score) = search("6k1/8/8/8/8/8/1R6/R5K1 w - - 0 1", 5);
+    assert!(score > MATE_BOUND);
+    assert_eq!(search("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3), ("0000".into(), 0)); // stalemate
+    assert_eq!(search("8/8/4k3/8/8/3NK3/8/8 w - - 0 1", 4).1, 0); // cannot win
+}
+
+#[test]
+fn avoids_repeating_when_winning() {
+    // White is a queen up. The position after Qd1-d2 has been seen, so it scores zero.
+    let b = Board::from_fen("7k/6pp/8/8/8/8/6PP/3Q3K w - - 10 40").unwrap();
+    let d2 = b.play(tripawn::uci::parse_move(&b, "d1d2").unwrap()).unwrap().0;
+    let limits = Limits { depth: Some(1), ..Limits::default() };
+    let report = Searcher::new(1).search(&b, &[d2.hash, 0], limits);
+    assert_ne!(report.best.to_string(), "d1d2");
+}
+
+#[test]
+fn stops_on_time_and_on_nodes() {
+    let b = Board::start();
+    let hard = Some(std::time::Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    let report = Searcher::new(8).search(&b, &[], Limits { hard, ..Limits::default() });
+    assert!(start.elapsed().as_millis() < 100 && report.best != Move::NONE);
+    let nodes = Some(5000);
+    assert!(Searcher::new(8).search(&b, &[], Limits { nodes, ..Limits::default() }).nodes <= 5000);
+}
+
+#[test]
+fn samples_survive_a_round_trip() {
+    let b = Board::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1").unwrap();
+    let s = Sample::new(&b, -123);
+    assert_eq!(Sample::from_bytes(&s.to_bytes()), s);
+    let mut squares = [EMPTY; 64];
+    s.for_each(|piece, sq| squares[sq] = piece);
+    assert_eq!(squares, b.squares);
+}

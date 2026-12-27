@@ -1,0 +1,106 @@
+# Plays pull requests against the champion, one at a time, and merges the ones that win.
+#
+# Every trigger here runs this file as it is on main, so a pull request cannot change its own
+# referee. Triggers only wake it up. It works out what to play by itself.
+name: Referee
+on:
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: referee
+  cancel-in-progress: false
+permissions: {}
+
+jobs:
+  pick:
+    # Set the repository variable PAUSED to true to stop all matches and merges.
+    if: vars.PAUSED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the results branch
+      pull-requests: write # comments
+    outputs:
+      found: ${{ steps.pick.outputs.found }}
+      number: ${{ steps.pick.outputs.number }}
+      sha: ${{ steps.pick.outputs.sha }}
+      champion: ${{ steps.pick.outputs.champion }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main, fetch-depth: 0 }
+      - uses: actions/checkout@v7
+        with: { ref: results, path: ledger }
+      - run: |
+          git config --global user.name "Tripawn referee"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - id: pick
+        run: python3 -m referee.github pick --ledger ledger
+        env: { GH_TOKEN: "${{ github.token }}" }
+
+  # The only job that runs code from the pull request. It has a read-only token, and the
+  # engines are built and run in containers with no network.
+  match:
+    needs: pick
+    if: needs.pick.outputs.found == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ needs.pick.outputs.champion }}", persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { ref: "${{ needs.pick.outputs.sha }}", path: candidate, persist-credentials: false }
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - run: pip install -r referee/requirements.txt
+      - run: scripts/build.sh engine "$RUNNER_TEMP/champion"
+      - name: Build the candidate
+        run: |
+          if ! scripts/build.sh candidate/engine "$RUNNER_TEMP/candidate" 2> build.log; then
+            tail -c 1500 build.log | jq -Rs '{verdict: "broken", reason: ., games: 0}' > result.json
+          fi
+      - name: Play
+        env: { SEED: "${{ github.run_id }}" }
+        run: |
+          test -f result.json || python -m referee.match "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/champion" \
+            --sandbox --seed "$SEED" --out result.json --pgn games.pgn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: match
+          path: |
+            result.json
+            games.pgn
+
+  settle:
+    needs: [pick, match]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # merge, and the results branch
+      pull-requests: write # comments
+      actions: write # start the next match
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main, fetch-depth: 0 }
+      - uses: actions/checkout@v7
+        with: { ref: results, path: ledger }
+      - uses: actions/download-artifact@v8
+        with: { name: match, path: match }
+      - run: |
+          git config --global user.name "Tripawn referee"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - run: >
+          python3 -m referee.github settle --ledger ledger --result match/result.json
+          --number "$NUMBER" --sha "$SHA" --champion "$CHAMPION"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.pick.outputs.number }}
+          SHA: ${{ needs.pick.outputs.sha }}
+          CHAMPION: ${{ needs.pick.outputs.champion }}
+      - run: gh workflow run referee.yml --repo "$GITHUB_REPOSITORY"
+        env: { GH_TOKEN: "${{ github.token }}" }

@@ -1,0 +1,30 @@
+# Fast tests on every pull request. This runs the pull request's own code with a read-only
+# token. It decides nothing: the referee workflow does that.
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: cargo test --release
+        working-directory: engine
+      - run: cargo run --release -- bench
+        working-directory: engine
+  referee:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - run: pip install -r referee/requirements.txt
+      - run: python -m unittest discover -t . referee/tests

@@ -1,0 +1,333 @@
+//! Alpha-beta search with iterative deepening.
+//!
+//! This is deliberately the plain version: a transposition table, captures first, killer
+//! moves, check extensions and a capture-only search at the leaves. Finding what to add
+//! is the competition.
+
+use crate::board::*;
+use crate::hand;
+use crate::movegen::generate;
+use crate::nnue::{Accumulator, NETWORK};
+use crate::tt::{Bound, Entry, Table};
+use std::time::{Duration, Instant};
+
+pub const MAX_PLY: usize = 128;
+const INFINITE: i32 = 32_000;
+pub const MATE: i32 = 31_000;
+/// Scores beyond this mean a forced mate.
+pub const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+
+#[derive(Clone, Default)]
+pub struct Limits {
+    pub depth: Option<i32>,
+    pub nodes: Option<u64>,
+    /// Do not start another depth after this long.
+    pub soft: Option<Duration>,
+    /// Abandon the search after this long.
+    pub hard: Option<Duration>,
+}
+
+pub struct Report {
+    pub best: Move,
+    pub score: i32,
+    pub depth: i32,
+    pub nodes: u64,
+}
+
+pub struct Searcher {
+    pub table: Table,
+    pub hand_eval: bool,
+    pub verbose: bool,
+    nodes: u64,
+    limits: Limits,
+    start: Instant,
+    stopped: bool,
+    /// Hashes of the game so far and then of the line being searched.
+    line: Vec<u64>,
+    accumulators: Vec<Accumulator>,
+    killers: [[Move; 2]; MAX_PLY + 1],
+    root_best: Move,
+}
+
+impl Searcher {
+    pub fn new(megabytes: usize) -> Self {
+        let blank = NETWORK.refresh(&Board::start());
+        Searcher {
+            table: Table::new(megabytes),
+            hand_eval: false,
+            verbose: false,
+            nodes: 0,
+            limits: Limits::default(),
+            start: Instant::now(),
+            stopped: false,
+            line: Vec::new(),
+            accumulators: vec![blank; MAX_PLY + 1],
+            killers: [[Move::NONE; 2]; MAX_PLY + 1],
+            root_best: Move::NONE,
+        }
+    }
+
+    /// `history` holds the hashes of earlier positions in the game, oldest first.
+    pub fn search(&mut self, board: &Board, history: &[u64], limits: Limits) -> Report {
+        self.start = Instant::now();
+        self.nodes = 0;
+        self.stopped = false;
+        self.limits = limits;
+        self.line = history.to_vec();
+        self.line.push(board.hash);
+        self.accumulators[0] = NETWORK.refresh(board);
+        self.killers = [[Move::NONE; 2]; MAX_PLY + 1];
+
+        // Fall back to any legal move, in case time runs out inside depth 1.
+        let fallback = generate(board, false).iter().copied().find(|&m| board.play(m).is_some());
+        let mut report = Report { best: fallback.unwrap_or(Move::NONE), score: 0, depth: 0, nodes: 0 };
+        if fallback.is_none() {
+            return report;
+        }
+
+        for depth in 1..=self.limits.depth.unwrap_or(100).min(MAX_PLY as i32 - 1) {
+            self.root_best = Move::NONE;
+            let score = self.negamax(board, depth, 0, -INFINITE, INFINITE);
+            // The root searches the old best move first, so a move found by an
+            // abandoned depth is at least as good as the old one.
+            if self.root_best != Move::NONE {
+                report.best = self.root_best;
+            }
+            if self.stopped {
+                break;
+            }
+            report.score = score;
+            report.depth = depth;
+            if self.verbose {
+                self.print_info(depth, score, report.best);
+            }
+            let out_of_time = self.limits.soft.is_some_and(|t| self.start.elapsed() >= t);
+            let mate_found = score.abs() > MATE_BOUND && MATE - score.abs() <= depth;
+            if out_of_time || mate_found && self.limits.depth.is_none() {
+                break;
+            }
+        }
+        report.nodes = self.nodes;
+        report
+    }
+
+    fn print_info(&self, depth: i32, score: i32, best: Move) {
+        let ms = self.start.elapsed().as_millis().max(1) as u64;
+        let score = if score.abs() > MATE_BOUND {
+            let plies = MATE - score.abs();
+            format!("mate {}", score.signum() * ((plies + 1) / 2))
+        } else {
+            format!("cp {score}")
+        };
+        let nps = self.nodes * 1000 / ms;
+        println!("info depth {depth} score {score} nodes {} nps {nps} time {ms} pv {best}", self.nodes);
+    }
+
+    #[inline]
+    fn count_node(&mut self) {
+        self.nodes += 1;
+        if self.limits.nodes.is_some_and(|n| self.nodes >= n) {
+            self.stopped = true;
+        }
+        if self.nodes % 1024 == 0 && self.limits.hard.is_some_and(|t| self.start.elapsed() >= t) {
+            self.stopped = true;
+        }
+    }
+
+    #[inline]
+    fn evaluate(&self, b: &Board, ply: usize) -> i32 {
+        let score = if self.hand_eval { hand::evaluate(b) } else { NETWORK.evaluate(&self.accumulators[ply], b.stm) };
+        score.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
+    fn is_draw(&self, b: &Board) -> bool {
+        if b.halfmove >= 100 || b.insufficient_material() {
+            return true;
+        }
+        // Only positions since the last capture or pawn move can repeat, and only
+        // every second one has the same side to move.
+        self.line.iter().rev().skip(2).step_by(2).take(b.halfmove as usize / 2).any(|&h| h == b.hash)
+    }
+
+    /// Moves to `next`, one ply deeper, and prepares its accumulator.
+    #[inline]
+    fn enter(&mut self, next: &Board, changes: &Changes, ply: usize) {
+        self.line.push(next.hash);
+        let (before, after) = self.accumulators.split_at_mut(ply + 1);
+        NETWORK.update(&before[ply], &mut after[0], changes);
+    }
+
+    fn negamax(&mut self, b: &Board, mut depth: i32, ply: usize, mut alpha: i32, mut beta: i32) -> i32 {
+        if ply > 0 {
+            if self.is_draw(b) {
+                // Checkmate on the hundredth half-move still counts as checkmate.
+                let mated = b.halfmove >= 100 && b.in_check() && !self.has_legal_move(b);
+                return if mated { ply as i32 - MATE } else { 0 };
+            }
+            // No line from here can beat a mate already found closer to the root.
+            alpha = alpha.max(ply as i32 - MATE);
+            beta = beta.min(MATE - ply as i32 - 1);
+            if alpha >= beta {
+                return alpha;
+            }
+        }
+        if ply >= MAX_PLY {
+            return self.evaluate(b, ply);
+        }
+        let in_check = b.in_check();
+        if in_check {
+            depth += 1;
+        }
+        if depth <= 0 {
+            return self.quiesce(b, ply, alpha, beta);
+        }
+        self.count_node();
+        if self.stopped {
+            return 0;
+        }
+
+        let known = self.table.get(b.hash);
+        if let Some(e) = known {
+            if ply > 0 && e.depth as i32 >= depth {
+                let score = from_table(e.score, ply);
+                let usable = match e.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => score >= beta,
+                    Bound::Upper => score <= alpha,
+                    Bound::None => false,
+                };
+                if usable {
+                    return score;
+                }
+            }
+        }
+        let first = known.map_or(Move::NONE, |e| e.mv);
+
+        let mut moves = generate(b, false);
+        let mut scores = self.order(b, &moves, first, ply);
+        let old_alpha = alpha;
+        let mut best_score = -INFINITE;
+        let mut best = Move::NONE;
+
+        for i in 0..moves.len() {
+            let m = pick(&mut moves, &mut scores, i);
+            let Some((next, changes)) = b.play(m) else { continue };
+            self.enter(&next, &changes, ply);
+            let score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+            self.line.pop();
+            if self.stopped {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                best = m;
+                if ply == 0 {
+                    self.root_best = m;
+                }
+            }
+            alpha = alpha.max(score);
+            if alpha >= beta {
+                if !b.is_capture(m) && self.killers[ply][0] != m {
+                    self.killers[ply] = [m, self.killers[ply][0]];
+                }
+                break;
+            }
+        }
+
+        if best == Move::NONE {
+            return if in_check { ply as i32 - MATE } else { 0 };
+        }
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score > old_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        let score = to_table(best_score, ply);
+        self.table.put(Entry { key: b.hash, mv: best, score, depth: depth.min(127) as i8, bound });
+        best_score
+    }
+
+    /// Searches captures only, so that no position is judged in the middle of a trade.
+    fn quiesce(&mut self, b: &Board, ply: usize, mut alpha: i32, beta: i32) -> i32 {
+        self.count_node();
+        if self.stopped {
+            return 0;
+        }
+        let mut best = self.evaluate(b, ply);
+        if best >= beta || ply >= MAX_PLY {
+            return best;
+        }
+        alpha = alpha.max(best);
+        let mut moves = generate(b, true);
+        let mut scores = self.order(b, &moves, Move::NONE, ply);
+        for i in 0..moves.len() {
+            let m = pick(&mut moves, &mut scores, i);
+            let Some((next, changes)) = b.play(m) else { continue };
+            self.enter(&next, &changes, ply);
+            let score = -self.quiesce(&next, ply + 1, -beta, -alpha);
+            self.line.pop();
+            if self.stopped {
+                return 0;
+            }
+            best = best.max(score);
+            alpha = alpha.max(score);
+            if alpha >= beta {
+                break;
+            }
+        }
+        best
+    }
+
+    fn has_legal_move(&self, b: &Board) -> bool {
+        generate(b, false).iter().any(|&m| b.play(m).is_some())
+    }
+
+    /// Table move, then captures (biggest victim, smallest attacker), killers, the rest.
+    fn order(&self, b: &Board, moves: &[Move], first: Move, ply: usize) -> [i32; 256] {
+        let mut scores = [0; 256];
+        for (score, &m) in scores.iter_mut().zip(moves) {
+            *score = if m == first {
+                1_000_000
+            } else if b.is_capture(m) || m.promotion() == Some(QUEEN) {
+                let victim = b.squares[m.to()];
+                let victim = if victim == EMPTY { 0 } else { victim as i32 % 6 };
+                let promotion = m.promotion().unwrap_or(0) as i32;
+                10_000 + (victim + promotion) * 10 - b.squares[m.from()] as i32 % 6
+            } else if self.killers[ply][0] == m {
+                9_000
+            } else if self.killers[ply][1] == m {
+                8_000
+            } else {
+                0
+            };
+        }
+        scores
+    }
+}
+
+/// Swaps the best remaining move into place `i` and returns it.
+#[inline]
+fn pick(moves: &mut [Move], scores: &mut [i32; 256], i: usize) -> Move {
+    let mut best = i;
+    for j in i + 1..moves.len() {
+        if scores[j] > scores[best] {
+            best = j;
+        }
+    }
+    moves.swap(i, best);
+    scores.swap(i, best);
+    moves[i]
+}
+
+/// Mate scores count plies from the root. The table counts them from the position itself.
+fn to_table(score: i32, ply: usize) -> i16 {
+    let ply = ply as i32;
+    (if score > MATE_BOUND { score + ply } else if score < -MATE_BOUND { score - ply } else { score }) as i16
+}
+
+fn from_table(score: i16, ply: usize) -> i32 {
+    let (score, ply) = (score as i32, ply as i32);
+    if score > MATE_BOUND { score - ply } else if score < -MATE_BOUND { score + ply } else { score }
+}
