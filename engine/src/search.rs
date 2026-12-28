@@ -16,6 +16,9 @@ const INFINITE: i32 = 32_000;
 pub const MATE: i32 = 31_000;
 /// Scores beyond this mean a forced mate.
 pub const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// Centipawns a position must be above beta, per ply left, to be cut off unsearched.
+const FUTILITY_MARGIN: i32 = 80;
+
 /// Keeps history scores below the scores of killer moves.
 const HISTORY_LIMIT: i32 = 7_000;
 
@@ -230,6 +233,16 @@ impl Searcher {
             }
         }
         let first = known.map_or(Move::NONE, |e| e.mv);
+
+        // Reverse futility pruning: close to the leaves, a position this far above beta will
+        // not fall back below it in the few plies left. Only where the window is null, so
+        // that the main line is always searched in full.
+        if ply > 0 && !in_check && depth <= 6 && beta - alpha == 1 && beta.abs() < MATE_BOUND {
+            let score = self.evaluate(b, ply);
+            if score - FUTILITY_MARGIN * depth >= beta {
+                return score;
+            }
+        }
 
         // Null move pruning: if passing the turn still leaves us above beta, a real move
         // almost surely would too. That fails in zugzwang, which is mostly a pawn-ending
