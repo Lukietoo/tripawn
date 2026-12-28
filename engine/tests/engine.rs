@@ -124,3 +124,84 @@ fn does_not_pass_its_way_out_of_zugzwang() {
     let (_, score) = search("3k4/3P4/4K3/8/8/8/8/8 b - - 0 1", 8);
     assert!(score < -300, "{score}");
 }
+
+/// The same question answered the slow way: play every recapture out by hand.
+fn best_recapture(b: &Board, to: usize) -> i32 {
+    const VALUE: [i32; 6] = [100, 320, 330, 500, 950, 20_000];
+    let victim = VALUE[b.squares[to] as usize % 6];
+    let cheapest = (0..64)
+        .filter(|&from| b.squares[from] != EMPTY && b.squares[from] as usize / 6 == b.stm && reaches(b, from, to))
+        .min_by_key(|&from| (b.squares[from] % 6, from));
+    let Some(from) = cheapest else { return 0 };
+    (victim - best_recapture(&moved(b, from, to), to)).max(0)
+}
+
+fn moved(b: &Board, from: usize, to: usize) -> Board {
+    let mut b = b.clone();
+    let piece = b.squares[from];
+    for sq in [from, to] {
+        let bit = 1u64 << sq;
+        b.kinds.iter_mut().for_each(|k| *k &= !bit);
+        b.colors.iter_mut().for_each(|c| *c &= !bit);
+        b.squares[sq] = EMPTY;
+    }
+    b.squares[to] = piece;
+    b.kinds[piece as usize % 6] |= 1 << to;
+    b.colors[piece as usize / 6] |= 1 << to;
+    b.stm ^= 1;
+    b
+}
+
+/// Whether the piece on `from` attacks `to`.
+fn reaches(b: &Board, from: usize, to: usize) -> bool {
+    use tripawn::attacks;
+    let (color, kind) = (b.squares[from] as usize / 6, b.squares[from] as usize % 6);
+    let reach = match kind {
+        PAWN => attacks::pawn(color, from),
+        KNIGHT => attacks::knight(from),
+        BISHOP => attacks::bishop(from, b.occupied()),
+        ROOK => attacks::rook(from, b.occupied()),
+        QUEEN => attacks::bishop(from, b.occupied()) | attacks::rook(from, b.occupied()),
+        _ => attacks::king(from),
+    };
+    reach >> to & 1 == 1
+}
+
+#[test]
+fn exchanges_match_playing_them_out() {
+    const VALUE: [i32; 6] = [100, 320, 330, 500, 950, 0];
+    let mut rng = Rng::new(11);
+    let mut checked = 0;
+    for _ in 0..200 {
+        let mut b = Board::start();
+        for _ in 0..80 {
+            let moves = legal_moves(&b);
+            if moves.is_empty() {
+                break;
+            }
+            for &m in moves.iter().filter(|m| b.squares[m.to()] != EMPTY && m.promotion().is_none()) {
+                let exact = VALUE[b.squares[m.to()] as usize % 6] - best_recapture(&moved(&b, m.from(), m.to()), m.to());
+                assert!(b.wins_exchange(m, exact), "{} {m} is worth {exact}", b.fen());
+                assert!(!b.wins_exchange(m, exact + 1), "{} {m} is only worth {exact}", b.fen());
+                checked += 1;
+            }
+            b = b.play(moves[rng.below(moves.len())]).unwrap().0;
+        }
+    }
+    assert!(checked > 5_000, "only {checked} captures checked");
+}
+
+#[test]
+fn exchanges_count_en_passant_and_promotion() {
+    let find = |fen: &str, name: &str| {
+        let b = Board::from_fen(fen).unwrap();
+        let m = legal_moves(&b).into_iter().find(|m| m.to_string() == name).unwrap();
+        (b, m)
+    };
+    let (b, m) = find("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6");
+    assert!(b.wins_exchange(m, 100) && !b.wins_exchange(m, 101));
+    let (b, m) = find("8/P6k/8/8/8/8/8/K7 w - - 0 1", "a7a8q");
+    assert!(b.wins_exchange(m, 850) && !b.wins_exchange(m, 851));
+    let (b, m) = find("1r6/P6k/8/8/8/8/8/K7 w - - 0 1", "a7a8q");
+    assert!(b.wins_exchange(m, -100) && !b.wins_exchange(m, -99));
+}
