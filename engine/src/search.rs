@@ -21,6 +21,8 @@ const FUTILITY_MARGIN: i32 = 80;
 
 /// Keeps history scores below the scores of killer moves.
 const HISTORY_LIMIT: i32 = 7_000;
+/// Puts captures that lose material below every quiet move.
+const LOSING_CAPTURE: i32 = -10_000;
 
 #[derive(Clone, Default)]
 pub struct Limits {
@@ -283,8 +285,8 @@ impl Searcher {
             self.enter(&next, Some(&changes), ply);
             // Late move reductions: moves are ordered best first, so a quiet move far down
             // the list rarely matters. Look at it less deeply, only asking whether it beats
-            // alpha, and search it properly if it does. Killer moves and captures
-            // score above HISTORY_LIMIT and are left alone.
+            // alpha, and search it properly if it does. Killer moves and captures that do
+            // not lose material score above HISTORY_LIMIT and are left alone.
             let reduction = if depth >= 3 && tried >= 3 && !in_check && scores[i] <= HISTORY_LIMIT && !next.in_check() {
                 self.reductions[depth.min(63) as usize][tried.min(63)]
             } else {
@@ -367,6 +369,10 @@ impl Searcher {
         let mut scores = self.order(b, &moves, Move::NONE, ply);
         for i in 0..moves.len() {
             let m = pick(&mut moves, &mut scores, i);
+            // Captures that lose material come last, and standing pat is better than them.
+            if scores[i] < 0 {
+                break;
+            }
             let Some((next, changes)) = b.play(m) else { continue };
             self.enter(&next, Some(&changes), ply);
             let score = -self.quiesce(&next, ply + 1, -beta, -alpha);
@@ -393,8 +399,8 @@ impl Searcher {
         generate(b, false).iter().any(|&m| b.play(m).is_some())
     }
 
-    /// Table move, then captures (biggest victim, smallest attacker), killers, and the
-    /// rest by history.
+    /// Table move, then captures (biggest victim, smallest attacker), killers, the rest by
+    /// history, and last the captures that lose material once the exchange is played out.
     fn order(&self, b: &Board, moves: &[Move], first: Move, ply: usize) -> [i32; 256] {
         let mut scores = [0; 256];
         for (score, &m) in scores.iter_mut().zip(moves) {
@@ -404,7 +410,8 @@ impl Searcher {
                 let victim = b.squares[m.to()];
                 let victim = if victim == EMPTY { 0 } else { victim as i32 % 6 };
                 let promotion = m.promotion().unwrap_or(0) as i32;
-                10_000 + (victim + promotion) * 10 - b.squares[m.from()] as i32 % 6
+                let base = if b.wins_exchange(m, 0) { 10_000 } else { LOSING_CAPTURE };
+                base + (victim + promotion) * 10 - b.squares[m.from()] as i32 % 6
             } else if self.killers[ply][0] == m {
                 9_000
             } else if self.killers[ply][1] == m {

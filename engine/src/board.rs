@@ -17,6 +17,9 @@ pub const KING: usize = 5;
 /// Mailbox value for an empty square. Otherwise `color * 6 + kind`.
 pub const EMPTY: u8 = 12;
 const NO_EP: u8 = 64;
+/// Rough piece values for weighing exchanges. The king's is never used up: it may only
+/// capture when nothing can capture back.
+const EXCHANGE_VALUE: [i32; 6] = [100, 320, 330, 500, 950, 0];
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -324,6 +327,84 @@ impl Board {
             || attacks::king(sq) & self.of(by, KING) != 0
             || attacks::bishop(sq, occ) & (self.of(by, BISHOP) | self.of(by, QUEEN)) != 0
             || attacks::rook(sq, occ) & (self.of(by, ROOK) | self.of(by, QUEEN)) != 0
+    }
+
+    /// Every piece of either color that attacks `sq`, if only `occ` were on the board.
+    fn attackers(&self, sq: usize, occ: u64) -> u64 {
+        let diagonal = self.kinds[BISHOP] | self.kinds[QUEEN];
+        let straight = self.kinds[ROOK] | self.kinds[QUEEN];
+        let attackers = attacks::pawn(BLACK, sq) & self.of(WHITE, PAWN)
+            | attacks::pawn(WHITE, sq) & self.of(BLACK, PAWN)
+            | attacks::knight(sq) & self.kinds[KNIGHT]
+            | attacks::king(sq) & self.kinds[KING]
+            | attacks::bishop(sq, occ) & diagonal
+            | attacks::rook(sq, occ) & straight;
+        attackers & occ
+    }
+
+    /// Static exchange evaluation: whether `m` comes out at least `threshold` ahead when
+    /// both sides keep recapturing on its target square, cheapest piece first, and either
+    /// may stop. Pins are ignored.
+    pub fn wins_exchange(&self, m: Move, threshold: i32) -> bool {
+        if m.flag() == CASTLE {
+            return threshold <= 0;
+        }
+        let (from, to) = (m.from(), m.to());
+        let mut occ = self.occupied() ^ (1 << from);
+        let mut gained = match self.squares[to] {
+            EMPTY => 0,
+            victim => EXCHANGE_VALUE[victim as usize % 6],
+        };
+        if m.flag() == EN_PASSANT {
+            gained = EXCHANGE_VALUE[PAWN];
+            occ ^= 1 << (to ^ 8);
+        }
+        let mut standing = self.squares[from] as usize % 6;
+        if let Some(kind) = m.promotion() {
+            gained += EXCHANGE_VALUE[kind] - EXCHANGE_VALUE[PAWN];
+            standing = kind;
+        }
+        // `balance` is how far the side that just captured is above what it needs.
+        let mut balance = gained - threshold;
+        if balance < 0 {
+            return false;
+        }
+        // Even losing the piece for nothing is good enough.
+        balance -= EXCHANGE_VALUE[standing];
+        if balance >= 0 {
+            return true;
+        }
+        occ |= 1 << to;
+        let mut side = self.stm ^ 1;
+        let mut attackers = self.attackers(to, occ);
+        // `balance` now belongs to the side that has just moved and assumes that its piece
+        // is taken. Whoever cannot, or need not, capture again loses the argument.
+        loop {
+            attackers &= occ;
+            let own = attackers & self.colors[side];
+            if own == 0 {
+                break;
+            }
+            let kind = (PAWN..=KING).find(|&k| own & self.kinds[k] != 0).unwrap();
+            if kind == KING && attackers & self.colors[side ^ 1] != 0 {
+                break;
+            }
+            let piece = own & self.kinds[kind];
+            occ ^= piece & piece.wrapping_neg();
+            // Pieces lined up behind the one that moved can now join in.
+            if matches!(kind, PAWN | BISHOP | QUEEN) {
+                attackers |= attacks::bishop(to, occ) & (self.kinds[BISHOP] | self.kinds[QUEEN]);
+            }
+            if matches!(kind, ROOK | QUEEN) {
+                attackers |= attacks::rook(to, occ) & (self.kinds[ROOK] | self.kinds[QUEEN]);
+            }
+            side ^= 1;
+            balance = -balance - 1 - EXCHANGE_VALUE[kind];
+            if balance >= 0 {
+                break;
+            }
+        }
+        side != self.stm
     }
 
     #[inline]
