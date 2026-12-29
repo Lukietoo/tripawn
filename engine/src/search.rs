@@ -311,6 +311,17 @@ impl Searcher {
         let mut best = Move::NONE;
         let mut tried = 0;
         let mut upcoming = 0;
+        // At shallow cut nodes only, stop spending time on low-ranked quiet
+        // moves once enough legal alternatives have failed to beat alpha.
+        let quiet_limit = if ply > 0 && !in_check && depth <= 5 && beta - alpha == 1
+            && beta.abs() < MATE_BOUND && b.has_pieces(b.stm)
+        {
+            3 + (depth * depth) as usize
+        } else {
+            usize::MAX
+        };
+        let mut searched_quiets = [Move::NONE; 256];
+        let mut quiet_count = 0;
 
         loop {
             let i = upcoming;
@@ -329,6 +340,17 @@ impl Searcher {
             // memory. Asking for it before playing the move hides much of the wait.
             self.table.prefetch(b.hash_after(m));
             let Some((next, changes)) = b.play(m) else { continue };
+            if is_quiet(b, m) {
+                // Preserve checks, all promotions, killers, the table move,
+                // and potential escapes from a forced mate.
+                if tried >= quiet_limit && best_score > -MATE_BOUND && scores[i] <= HISTORY_LIMIT
+                    && m.promotion().is_none() && !next.in_check()
+                {
+                    continue;
+                }
+                searched_quiets[quiet_count] = m;
+                quiet_count += 1;
+            }
             self.enter(&next, Some(changes), ply);
             // Late move reductions: moves are ordered best first, so a quiet move far down
             // the list rarely matters. Look at it less deeply, only asking whether it beats
@@ -376,10 +398,8 @@ impl Searcher {
                     let bonus = (depth * depth).min(400);
                     self.credit(b.stm, m, bonus);
                     // The quiet moves tried before this one were worse, so mark them down.
-                    for &earlier in &moves[..i] {
-                        if is_quiet(b, earlier) {
-                            self.credit(b.stm, earlier, -bonus);
-                        }
+                    for &earlier in &searched_quiets[..quiet_count - 1] {
+                        self.credit(b.stm, earlier, -bonus);
                     }
                 }
                 break;
