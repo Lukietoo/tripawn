@@ -115,17 +115,37 @@ impl Searcher {
             return report;
         }
 
-        for depth in 1..=self.limits.depth.unwrap_or(100).min(MAX_PLY as i32 - 1) {
-            self.root_best = Move::NONE;
-            let score = self.negamax(board, depth, 0, -INFINITE, INFINITE);
-            // The root searches the old best move first, so a move found by an
-            // abandoned depth is at least as good as the old one.
-            if self.root_best != Move::NONE {
-                report.best = self.root_best;
-            }
-            if self.stopped {
-                break;
-            }
+        'deepening: for depth in 1..=self.limits.depth.unwrap_or(100).min(MAX_PLY as i32 - 1) {
+            // Iterative deepening normally changes the score by little. Search
+            // a narrow window around the last completed score, widening the
+            // failing side until we have an exact score.
+            let aspirating = depth >= 5 && report.score.abs() < MATE_BOUND;
+            let mut delta = 25;
+            let mut alpha = if aspirating { report.score - delta } else { -INFINITE };
+            let mut beta = if aspirating { report.score + delta } else { INFINITE };
+            let score = loop {
+                self.root_best = Move::NONE;
+                let score = self.negamax(board, depth, 0, alpha, beta);
+                if self.stopped {
+                    // A move from a failed aspiration probe is not a proven
+                    // improvement. Keep the last completed iteration instead.
+                    if !aspirating && self.root_best != Move::NONE {
+                        report.best = self.root_best;
+                    }
+                    break 'deepening;
+                }
+                if score <= alpha && alpha > -INFINITE {
+                    alpha = (alpha - delta).max(-INFINITE);
+                } else if score >= beta && beta < INFINITE {
+                    beta = (beta + delta).min(INFINITE);
+                } else {
+                    if self.root_best != Move::NONE {
+                        report.best = self.root_best;
+                    }
+                    break score;
+                }
+                delta = (delta * 2).min(INFINITE);
+            };
             report.score = score;
             report.depth = depth;
             if self.verbose {
