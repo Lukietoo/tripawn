@@ -41,6 +41,19 @@ impl Table {
         ((key as u128 * self.entries.len() as u128) >> 64) as usize
     }
 
+    /// Asks the processor to start loading the entry for `key`, without waiting for it.
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `slot` is always inside the table, and a prefetch never faults.
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            _mm_prefetch::<_MM_HINT_T0>(self.entries.as_ptr().add(self.slot(key)).cast());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = key;
+    }
+
     #[inline]
     pub fn get(&self, key: u64) -> Option<Entry> {
         let e = self.entries[self.slot(key)];

@@ -53,7 +53,14 @@ fn parse_limits(words: &[&str], stm: usize) -> Limits {
     limits
 }
 
+/// Builds the move tables and unpacks the network, which takes about a tenth of a second,
+/// so that it does not happen on the clock of the first move.
+fn warm_up() {
+    crate::search::Searcher::new(1).search(&Board::start(), &[], Limits { depth: Some(1), ..Limits::default() });
+}
+
 pub fn run() {
+    warm_up();
     let mut searcher = Searcher::new(16);
     searcher.verbose = true;
     let mut board = Board::start();
@@ -115,6 +122,7 @@ const BENCH: [&str; 8] = [
 
 /// Prints a node count that changes only when the search changes, and the speed.
 pub fn bench(depth: i32) {
+    warm_up();
     let mut searcher = Searcher::new(16);
     let (mut nodes, start) = (0, Instant::now());
     for fen in BENCH {

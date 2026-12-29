@@ -13,6 +13,12 @@ impl MoveList {
     pub fn new() -> Self {
         MoveList { moves: [Move::NONE; 256], len: 0 }
     }
+    /// A list of one.
+    pub fn only(m: Move) -> Self {
+        let mut list = Self::new();
+        list.push(m);
+        list
+    }
     #[inline]
     fn push(&mut self, m: Move) {
         self.moves[self.len] = m;

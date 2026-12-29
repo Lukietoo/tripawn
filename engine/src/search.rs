@@ -6,7 +6,7 @@
 
 use crate::board::*;
 use crate::hand;
-use crate::movegen::generate;
+use crate::movegen::{generate, MoveList};
 use crate::nnue::{Accumulator, NETWORK};
 use crate::tt::{Bound, Entry, Table};
 use std::time::{Duration, Instant};
@@ -52,6 +52,11 @@ pub struct Searcher {
     /// Hashes of the game so far and then of the line being searched.
     line: Vec<u64>,
     accumulators: Vec<Accumulator>,
+    /// How each ply's accumulator differs from the one before. None means a pass.
+    changes: [Option<Changes>; MAX_PLY + 1],
+    /// Accumulators up to this ply are current. Deeper ones are brought up to date only
+    /// when a position is evaluated, since many are cut off before that.
+    current: usize,
     killers: [[Move; 2]; MAX_PLY + 1],
     /// Plies where the line being searched passed the turn.
     passed: [bool; MAX_PLY + 1],
@@ -75,6 +80,8 @@ impl Searcher {
             stopped: false,
             line: Vec::new(),
             accumulators: vec![blank; MAX_PLY + 1],
+            changes: [None; MAX_PLY + 1],
+            current: 0,
             killers: [[Move::NONE; 2]; MAX_PLY + 1],
             passed: [false; MAX_PLY + 1],
             history: Box::new([[[0; 64]; 64]; 2]),
@@ -103,6 +110,7 @@ impl Searcher {
         self.line = history.to_vec();
         self.line.push(board.hash);
         self.accumulators[0] = NETWORK.refresh(board);
+        self.current = 0;
         self.killers = [[Move::NONE; 2]; MAX_PLY + 1];
         self.passed = [false; MAX_PLY + 1];
         // What worked last move is a hint for this one, but a fading one.
@@ -185,8 +193,20 @@ impl Searcher {
     }
 
     #[inline]
-    fn evaluate(&self, b: &Board, ply: usize) -> i32 {
-        let score = if self.hand_eval { hand::evaluate(b) } else { NETWORK.evaluate(&self.accumulators[ply], b.stm) };
+    fn evaluate(&mut self, b: &Board, ply: usize) -> i32 {
+        let score = if self.hand_eval {
+            hand::evaluate(b)
+        } else {
+            while self.current < ply {
+                let (before, after) = self.accumulators.split_at_mut(self.current + 1);
+                match &self.changes[self.current + 1] {
+                    Some(changes) => NETWORK.update(&before[self.current], &mut after[0], changes),
+                    None => after[0].clone_from(&before[self.current]),
+                }
+                self.current += 1;
+            }
+            NETWORK.evaluate(&self.accumulators[ply], b.stm)
+        };
         score.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
@@ -199,15 +219,12 @@ impl Searcher {
         self.line.iter().rev().skip(2).step_by(2).take(b.halfmove as usize / 2).any(|&h| h == b.hash)
     }
 
-    /// Moves to `next`, one ply deeper, and prepares its accumulator. No changes means a pass.
+    /// Moves to `next`, one ply deeper. No changes means a pass.
     #[inline]
-    fn enter(&mut self, next: &Board, changes: Option<&Changes>, ply: usize) {
+    fn enter(&mut self, next: &Board, changes: Option<Changes>, ply: usize) {
         self.line.push(next.hash);
-        let (before, after) = self.accumulators.split_at_mut(ply + 1);
-        match changes {
-            Some(changes) => NETWORK.update(&before[ply], &mut after[0], changes),
-            None => after[0].clone_from(&before[ply]),
-        }
+        self.changes[ply + 1] = changes;
+        self.current = self.current.min(ply);
     }
 
     fn negamax(&mut self, b: &Board, mut depth: i32, ply: usize, mut alpha: i32, mut beta: i32) -> i32 {
@@ -259,24 +276,16 @@ impl Searcher {
         // Reverse futility pruning: close to the leaves, a position this far above beta will
         // not fall back below it in the few plies left. Only where the window is null, so
         // that the main line is always searched in full.
-        if ply > 0 && !in_check && depth <= 6 && beta - alpha == 1 && beta.abs() < MATE_BOUND {
-            let score = self.evaluate(b, ply);
-            if score - FUTILITY_MARGIN * depth >= beta {
-                return score;
-            }
+        let may_cut = ply > 0 && !in_check && beta.abs() < MATE_BOUND;
+        let standing = if may_cut { self.evaluate(b, ply) } else { 0 };
+        if may_cut && depth <= 6 && beta - alpha == 1 && standing - FUTILITY_MARGIN * depth >= beta {
+            return standing;
         }
 
         // Null move pruning: if passing the turn still leaves us above beta, a real move
         // almost surely would too. That fails in zugzwang, which is mostly a pawn-ending
         // problem, so it needs a piece on the board. Never two passes in a row.
-        if ply > 0
-            && !in_check
-            && depth >= 3
-            && !self.passed[ply - 1]
-            && beta.abs() < MATE_BOUND
-            && b.has_pieces(b.stm)
-            && self.evaluate(b, ply) >= beta
-        {
+        if may_cut && depth >= 3 && !self.passed[ply - 1] && b.has_pieces(b.stm) && standing >= beta {
             let next = b.pass();
             self.enter(&next, None, ply);
             self.passed[ply] = true;
@@ -292,17 +301,35 @@ impl Searcher {
             }
         }
 
-        let mut moves = generate(b, false);
+        // The table's move often ends the search here by itself, so the other moves are not
+        // even generated until it has been tried.
+        let mut listed = !b.could_play(first);
+        let mut moves = if listed { generate(b, false) } else { MoveList::only(first) };
         let mut scores = self.order(b, &moves, first, ply);
         let old_alpha = alpha;
         let mut best_score = -INFINITE;
         let mut best = Move::NONE;
         let mut tried = 0;
+        let mut upcoming = 0;
 
-        for i in 0..moves.len() {
+        loop {
+            let i = upcoming;
+            upcoming += 1;
+            if i == 1 && !listed {
+                moves = generate(b, false);
+                scores = self.order(b, &moves, first, ply);
+                pick(&mut moves, &mut scores, 0);
+                listed = true;
+            }
+            if i >= moves.len() {
+                break;
+            }
             let m = pick(&mut moves, &mut scores, i);
+            // The next position will be looked up in the table, which is usually far away in
+            // memory. Asking for it before playing the move hides much of the wait.
+            self.table.prefetch(b.hash_after(m));
             let Some((next, changes)) = b.play(m) else { continue };
-            self.enter(&next, Some(&changes), ply);
+            self.enter(&next, Some(changes), ply);
             // Late move reductions: moves are ordered best first, so a quiet move far down
             // the list rarely matters. Look at it less deeply, only asking whether it beats
             // alpha, and search it properly if it does. Killer moves and captures that do
@@ -394,7 +421,7 @@ impl Searcher {
                 break;
             }
             let Some((next, changes)) = b.play(m) else { continue };
-            self.enter(&next, Some(&changes), ply);
+            self.enter(&next, Some(changes), ply);
             let score = -self.quiesce(&next, ply + 1, -beta, -alpha);
             self.line.pop();
             if self.stopped {
