@@ -417,6 +417,25 @@ impl Board {
         self.squares[m.to()] != EMPTY || m.flag() == EN_PASSANT
     }
 
+    /// A cheap check on a move remembered for this position: one of our pieces goes
+    /// somewhere we do not already stand.
+    #[inline]
+    pub fn could_play(&self, m: Move) -> bool {
+        m != Move::NONE && self.colors[self.stm] >> m.from() & 1 == 1 && self.colors[self.stm] >> m.to() & 1 == 0
+    }
+
+    /// The hash after an ordinary move, without playing it. Wrong after castling, en passant,
+    /// promotion, or a change of castling or en passant rights, so it is only good for hints.
+    #[inline]
+    pub fn hash_after(&self, m: Move) -> u64 {
+        let (piece, victim) = (self.squares[m.from()] as usize, self.squares[m.to()]);
+        let mut hash = self.hash ^ KEYS.black ^ KEYS.piece[piece][m.from()] ^ KEYS.piece[piece][m.to()];
+        if victim != EMPTY {
+            hash ^= KEYS.piece[victim as usize][m.to()];
+        }
+        hash
+    }
+
     /// Plays a pseudo-legal move on a copy. Returns None if it leaves the king in check.
     pub fn play(&self, m: Move) -> Option<(Board, Changes)> {
         let mut b = self.clone();
