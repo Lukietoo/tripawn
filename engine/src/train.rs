@@ -4,10 +4,12 @@
 //! tripawn train games1.data games2.data --out nets/tripawn.nnue --epochs 20
 //! ```
 //!
+//! With `--mirror`, positions are also shown flipped left to right.
+//!
 //! The target blends what the search thought with how the game ended. Gradients are
 //! written out by hand and checked against finite differences in the tests.
 
-use crate::board::{BLACK, WHITE};
+use crate::board::{BLACK, EMPTY, KING, ROOK, WHITE};
 use crate::nnue::*;
 use crate::rng::Rng;
 use crate::selfplay::{option, Sample, SAMPLE_BYTES};
@@ -132,6 +134,31 @@ impl Adam {
     }
 }
 
+/// The position flipped left to right, which is worth the same, or None where someone may
+/// still be able to castle, since castling is not symmetric. Samples do not store castling
+/// rights, so a king and a rook on their starting squares count as able to.
+fn mirrored(s: &Sample) -> Option<Sample> {
+    let mut board = [EMPTY; 64];
+    s.for_each(|piece, sq| board[sq] = piece);
+    for (color, king, rooks) in [(WHITE, 4, [0, 7]), (BLACK, 60, [56, 63])] {
+        let own = |kind: usize| (color * 6 + kind) as u8;
+        if board[king] == own(KING) && rooks.iter().any(|&sq| board[sq] == own(ROOK)) {
+            return None;
+        }
+    }
+    let mut out = Sample { occupied: 0, pieces: [0; 16], ..*s };
+    let mut n = 0;
+    for sq in 0..64 {
+        let piece = board[sq ^ 7];
+        if piece != EMPTY {
+            out.occupied |= 1 << sq;
+            out.pieces[n / 2] |= piece << (n % 2 * 4);
+            n += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Total error over `samples`, split across threads. Each thread fills its own gradient.
 fn run_batch(w: &[f32], samples: &[Sample], share: f32, grads: &mut [Vec<f32>], learn: bool) -> f64 {
     let chunk = samples.len().div_ceil(grads.len());
@@ -159,6 +186,7 @@ pub fn main(args: &[String]) {
     let batch: usize = option(args, "--batch", 8192);
     let share: f32 = option(args, "--result-share", 0.1);
     let peak: f32 = option(args, "--rate", 0.002);
+    let mirror = args.iter().any(|a| a == "--mirror");
     let threads: usize = option(args, "--threads", std::thread::available_parallelism().map_or(1, |n| n.get()));
 
     let mut data = Vec::new();
@@ -182,6 +210,14 @@ pub fn main(args: &[String]) {
     for epoch in 1..=epochs {
         for i in (1..data.len()).rev() {
             data.swap(i, rng.below(i + 1));
+        }
+        if mirror {
+            // Show each position either way round, by a coin toss every epoch.
+            for s in &mut data {
+                if rng.below(2) == 1 {
+                    *s = mirrored(s).unwrap_or(*s);
+                }
+            }
         }
         let mut loss = 0.0;
         for part in data.chunks(batch) {
@@ -239,6 +275,16 @@ mod tests {
             let numeric = (up - down) / (2.0 * h);
             assert!((numeric - grad[i]).abs() < 2e-3 + grad[i].abs() * 0.05, "{i}: {numeric} vs {}", grad[i]);
         }
+    }
+
+    #[test]
+    fn mirroring_flips_files_and_leaves_castling_alone() {
+        assert!(mirrored(&sample()).is_none());
+        let of = |fen: &str| Sample::new(&Board::from_fen(fen).unwrap(), 40);
+        let left = of("1k3r2/pp6/8/3n4/8/5Q2/PP4P1/1K1R4 w - - 0 1");
+        let right = of("2r3k1/6pp/8/4n3/8/2Q5/1P4PP/4R1K1 w - - 0 1");
+        assert_eq!(mirrored(&left), Some(right));
+        assert_eq!(mirrored(&right), Some(left));
     }
 
     #[test]

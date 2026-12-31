@@ -1,4 +1,4 @@
-//! The evaluation network: 768 inputs -> 128 hidden, seen from both sides -> 1 output.
+//! The evaluation network: 768 inputs -> 256 hidden, seen from both sides -> 1 output.
 //!
 //! Each input is "this kind of piece, mine or theirs, on this square". A move changes at
 //! most four inputs, so the hidden layer is updated instead of recomputed. All inference
@@ -8,7 +8,7 @@ use crate::board::*;
 use std::sync::LazyLock;
 
 pub const INPUTS: usize = 768;
-pub const HIDDEN: usize = 128;
+pub const HIDDEN: usize = 256;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 /// Network output of 1.0 is this many centipawns.
