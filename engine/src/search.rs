@@ -28,7 +28,8 @@ const LOSING_CAPTURE: i32 = -10_000;
 pub struct Limits {
     pub depth: Option<i32>,
     pub nodes: Option<u64>,
-    /// Do not start another depth after this long.
+    /// Aim to stop after a depth that ends around here. Unless it equals `hard`, the search
+    /// moves it by how settled the choice of move is.
     pub soft: Option<Duration>,
     /// Abandon the search after this long.
     pub hard: Option<Duration>,
@@ -65,6 +66,8 @@ pub struct Searcher {
     /// Plies to take off a late quiet move, by depth and by how many moves came before.
     reductions: [[i32; 64]; 64],
     root_best: Move,
+    /// Nodes spent below the best root move of this depth.
+    root_best_nodes: u64,
 }
 
 impl Searcher {
@@ -92,6 +95,7 @@ impl Searcher {
                 })
             }),
             root_best: Move::NONE,
+            root_best_nodes: 0,
         }
     }
 
@@ -123,11 +127,14 @@ impl Searcher {
             return report;
         }
 
+        // Depths in a row that kept the same best move.
+        let mut stable = 0;
         'deepening: for depth in 1..=self.limits.depth.unwrap_or(100).min(MAX_PLY as i32 - 1) {
             // Iterative deepening normally changes the score by little. Search
             // a narrow window around the last completed score, widening the
             // failing side until we have an exact score.
             let aspirating = depth >= 5 && report.score.abs() < MATE_BOUND;
+            let (last_best, last_score, nodes_before) = (report.best, report.score, self.nodes);
             let mut delta = 25;
             let mut alpha = if aspirating { report.score - delta } else { -INFINITE };
             let mut beta = if aspirating { report.score + delta } else { INFINITE };
@@ -159,7 +166,13 @@ impl Searcher {
             if self.verbose {
                 self.print_info(depth, score, report.best);
             }
-            let out_of_time = self.limits.soft.is_some_and(|t| self.start.elapsed() >= t);
+            stable = if report.best == last_best { stable + 1 } else { 0 };
+            let mut soft = self.limits.soft;
+            if depth >= 5 && soft < self.limits.hard {
+                let share = self.root_best_nodes as f64 / (self.nodes - nodes_before).max(1) as f64;
+                soft = soft.map(|t| t.mul_f64(patience(share, stable, last_score - score)));
+            }
+            let out_of_time = soft.is_some_and(|t| self.start.elapsed() >= t);
             let mate_found = score.abs() > MATE_BOUND && MATE - score.abs() <= depth;
             if out_of_time || mate_found && self.limits.depth.is_none() {
                 break;
@@ -351,6 +364,7 @@ impl Searcher {
                 searched_quiets[quiet_count] = m;
                 quiet_count += 1;
             }
+            let nodes_before = self.nodes;
             self.enter(&next, Some(changes), ply);
             // Late move reductions: moves are ordered best first, so a quiet move far down
             // the list rarely matters. Look at it less deeply, only asking whether it beats
@@ -387,6 +401,7 @@ impl Searcher {
                 best = m;
                 if ply == 0 {
                     self.root_best = m;
+                    self.root_best_nodes = self.nodes - nodes_before;
                 }
             }
             alpha = alpha.max(score);
@@ -489,6 +504,14 @@ impl Searcher {
         }
         scores
     }
+}
+
+/// How much of the planned time to use. Less when one move takes most of the effort (`share`)
+/// and has stayed best for several depths, more when the choice changes or the score drops.
+fn patience(share: f64, stable: usize, drop: i32) -> f64 {
+    let calm = [1.4, 1.2, 1.0, 0.9, 0.85][stable.min(4)];
+    let alarm = 1.0 + drop.clamp(0, 50) as f64 / 100.0;
+    ((1.8 - share) * calm * alarm).clamp(0.5, 2.5)
 }
 
 fn is_quiet(b: &Board, m: Move) -> bool {
