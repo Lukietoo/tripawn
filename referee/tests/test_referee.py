@@ -9,23 +9,28 @@ import chess
 
 from referee import sprt
 from referee.engine import Engine
-from referee.match import OPENINGS, play_game
+from referee.match import OPENINGS, play_game, run_match
 
 FAKE = pathlib.Path(__file__).with_name("fake_engine.py")
 
 
+def fake(folder, mode):
+    """A copy of the fake engine that behaves as `mode` says."""
+    path = os.path.join(folder, f"engine_{mode}")
+    shutil.copy(FAKE, path)
+    os.chmod(path, 0o755)
+    return path
+
+
 class Cheating(unittest.TestCase):
-    def play(self, mode, base=1.0, opponent="normal"):
-        """The faulty engine has White."""
+    def play(self, mode, base=1.0, opponent="normal", games=1):
+        """The faulty engine has White. Returns the last of `games` games."""
         with tempfile.TemporaryDirectory() as d:
-            engines = []
-            for m in (mode, opponent):
-                path = os.path.join(d, f"engine_{m}")
-                shutil.copy(FAKE, path)
-                os.chmod(path, 0o755)
-                engines.append(Engine(path, m))
+            engines = [Engine(fake(d, m), m) for m in (mode, opponent)]
             try:
-                return play_game(*engines, chess.STARTING_FEN, base, 0.01)
+                for _ in range(games):
+                    result = play_game(*engines, chess.STARTING_FEN, base, 0.01)
+                return result
             finally:
                 for e in engines:
                     e.close()
@@ -49,6 +54,22 @@ class Cheating(unittest.TestCase):
         points, reason, _ = self.play("ponder", base=30.0, opponent="slow")
         self.assertEqual(points, 0)
         self.assertIn("opponent's time", reason)
+
+    def test_dying_between_games_loses_the_next_game(self):
+        points, reason, board = self.play("quit", base=20.0, games=2)
+        self.assertEqual(points, 0)
+        self.assertIn("forfeit: quit: the engine exited", reason)
+        self.assertEqual(len(board.move_stack), 0)
+
+    def test_a_match_goes_on_when_the_candidate_dies_between_games(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run_match(
+                (fake(d, "quit"), []), (fake(d, "normal"), []), base=20.0, increment=0.01,
+                max_games=4, workers=1, fixed=True, log=lambda line: None,
+            )  # fmt: skip
+        self.assertEqual(result["games"], 4)
+        self.assertTrue(result["forfeits"])
+        self.assertTrue(all(f.startswith("forfeit: candidate") for f in result["forfeits"]))
 
     def test_honest_game_finishes(self):
         points, reason, board = self.play("normal", base=20.0)
