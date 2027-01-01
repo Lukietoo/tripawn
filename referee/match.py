@@ -77,9 +77,16 @@ def play_game(white, black, fen, base, increment):
     board = chess.Board(fen)
     engines = {chess.WHITE: white, chess.BLACK: black}
     clocks = {chess.WHITE: base, chess.BLACK: base}
-    for engine in (white, black):
-        engine.new_game()
-    idle_since = {color: engine.cpu_seconds() for color, engine in engines.items()}
+    idle_since = {}
+    for color, engine in engines.items():
+        # An engine that dies or hangs between games loses this game. Letting the error
+        # escape would stop the whole match with no result, and the pull request would be
+        # picked again and again.
+        try:
+            engine.new_game()
+            idle_since[color] = engine.cpu_seconds()
+        except EngineError as e:
+            return (0.0 if color == chess.WHITE else 1.0), f"forfeit: {engine.name}: {e}", board
     idle_used = {chess.WHITE: 0.0, chess.BLACK: 0.0}
     while True:
         if board.is_checkmate():
@@ -102,8 +109,11 @@ def play_game(white, black, fen, base, increment):
                 return lost, f"forfeit: {engine.name} was thinking on its opponent's time", board
             move = ask_for_move(engine, board, fen, clocks, increment)
             idle_since[turn] = engine.cpu_seconds()
-        except (Forfeit, EngineError) as e:
+        except Forfeit as e:
             return lost, f"forfeit: {e}", board
+        except EngineError as e:
+            # Name the engine, so that a candidate's crash counts toward "broken".
+            return lost, f"forfeit: {engine.name}: {e}", board
         board.push(move)
 
 
