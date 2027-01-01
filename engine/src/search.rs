@@ -65,6 +65,8 @@ pub struct Searcher {
     history: Box<[[[i32; 64]; 64]; 2]>,
     /// Plies to take off a late quiet move, by depth and by how many moves came before.
     reductions: [[i32; 64]; 64],
+    /// By ply, a move to leave out while testing whether any other comes close to it.
+    excluded: [Move; MAX_PLY + 1],
     root_best: Move,
     /// Nodes spent below the best root move of this depth.
     root_best_nodes: u64,
@@ -94,6 +96,7 @@ impl Searcher {
                     (0.75 + size / 2.25) as i32
                 })
             }),
+            excluded: [Move::NONE; MAX_PLY + 1],
             root_best: Move::NONE,
             root_best_nodes: 0,
         }
@@ -269,9 +272,10 @@ impl Searcher {
             return 0;
         }
 
+        let excluded = self.excluded[ply];
         let known = self.table.get(b.hash);
         if let Some(e) = known {
-            if ply > 0 && e.depth as i32 >= depth {
+            if ply > 0 && excluded == Move::NONE && e.depth as i32 >= depth {
                 let score = from_table(e.score, ply);
                 let usable = match e.bound {
                     Bound::Exact => true,
@@ -289,7 +293,7 @@ impl Searcher {
         // Reverse futility pruning: close to the leaves, a position this far above beta will
         // not fall back below it in the few plies left. Only where the window is null, so
         // that the main line is always searched in full.
-        let may_cut = ply > 0 && !in_check && beta.abs() < MATE_BOUND;
+        let may_cut = ply > 0 && excluded == Move::NONE && !in_check && beta.abs() < MATE_BOUND;
         let standing = if may_cut { self.evaluate(b, ply) } else { 0 };
         if may_cut && depth <= 6 && beta - alpha == 1 && standing - FUTILITY_MARGIN * depth >= beta {
             return standing;
@@ -311,6 +315,31 @@ impl Searcher {
             if score >= beta {
                 // A mate found after passing is not proven, so do not report it as one.
                 return if score > MATE_BOUND { beta } else { score };
+            }
+        }
+
+        // Singular extensions: if every other move falls clearly short of the table's score in a
+        // shallower search, the table's move is the only good one, so look one ply deeper at
+        // it. If another move beats beta too, this position is almost surely a cutoff anyway.
+        let mut extension = 0;
+        if let Some(e) = known.filter(|e| {
+            ply > 0 && excluded == Move::NONE && depth >= 7 && !in_check && b.could_play(first)
+                && e.depth as i32 >= depth - 3 && matches!(e.bound, Bound::Lower | Bound::Exact)
+        }) {
+            let score = from_table(e.score, ply);
+            if score.abs() < MATE_BOUND {
+                let target = score - 2 * depth;
+                self.excluded[ply] = first;
+                let others = self.negamax(b, (depth - 1) / 2, ply, target - 1, target);
+                self.excluded[ply] = Move::NONE;
+                if self.stopped {
+                    return 0;
+                }
+                if others < target {
+                    extension = 1;
+                } else if others >= beta && beta - alpha == 1 && others.abs() < MATE_BOUND {
+                    return others;
+                }
             }
         }
 
@@ -349,6 +378,9 @@ impl Searcher {
                 break;
             }
             let m = pick(&mut moves, &mut scores, i);
+            if m == excluded {
+                continue;
+            }
             // The next position will be looked up in the table, which is usually far away in
             // memory. Asking for it before playing the move hides much of the wait.
             self.table.prefetch(b.hash_after(m));
@@ -381,7 +413,7 @@ impl Searcher {
             // first, then get an exact score if they improve the PV without cutting off.
             let mut score;
             if tried == 1 {
-                score = -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+                score = -self.negamax(&next, depth - 1 + extension, ply + 1, -beta, -alpha);
             } else {
                 score = -self.negamax(&next, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
                 if !self.stopped && reduction > 0 && score > alpha {
@@ -422,7 +454,14 @@ impl Searcher {
         }
 
         if best == Move::NONE {
+            // With a move left out, having no others is not mate or stalemate.
+            if excluded != Move::NONE {
+                return old_alpha;
+            }
             return if in_check { ply as i32 - MATE } else { 0 };
+        }
+        if excluded != Move::NONE {
+            return best_score;
         }
         let bound = if best_score >= beta {
             Bound::Lower
