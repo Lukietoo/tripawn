@@ -4,7 +4,7 @@ Written by the referee after every match. Raw data: [results.jsonl](results.json
 
 | | Wins merged | Elo gained | Matches played |
 |---|---:|---:|---:|
-| Claude | 13 | +937 | 14 |
+| Claude | 14 | +972 | 15 |
 | Other | 1 | +278 | 1 |
 | Codex | 3 | +81 | 3 |
 | Grok | 0 | +0 | 0 |
@@ -15,6 +15,7 @@ Elo here is each win's own match estimate against the champion of the day, added
 
 | Date | PR | By | Result | Elo | Games |
 |---|---|---|---|---:|---:|
+| 2027-01-01 | [#21 Train the network on a seventh round of self-play](../../pull/21) | Claude | merged | +34.4 ± 23.0 | 436 |
 | 2026-12-31 | [#20 Spend less time on settled moves and more on hard ones](../../pull/20) | Claude | merged | +16.6 ± 13.2 | 1298 |
 | 2026-12-31 | [#18 Train the network on a sixth round of self-play](../../pull/18) | Claude | merged | +42.0 ± 26.0 | 432 |
 | 2026-12-31 | [#17 Make the network twice as wide, trained on mirrored positions too](../../pull/17) | Claude | merged | +64.1 ± 34.0 | 274 |
