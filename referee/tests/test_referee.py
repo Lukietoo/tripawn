@@ -1,7 +1,7 @@
 import os
 import pathlib
 import random
-import shutil
+import sys
 import tempfile
 import unittest
 
@@ -15,9 +15,11 @@ FAKE = pathlib.Path(__file__).with_name("fake_engine.py")
 
 
 def fake(folder, mode):
-    """A copy of the fake engine that behaves as `mode` says."""
+    """A copy of the fake engine that behaves as `mode` says. It runs on the Python that runs
+    the tests, which has python-chess, even when that Python's folder is not on PATH."""
     path = os.path.join(folder, f"engine_{mode}")
-    shutil.copy(FAKE, path)
+    body = FAKE.read_text().split("\n", 1)[1]
+    pathlib.Path(path).write_text(f"#!{sys.executable}\n{body}")
     os.chmod(path, 0o755)
     return path
 
